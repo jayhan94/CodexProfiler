@@ -1732,6 +1732,32 @@ fn quote_price(quote: &BillingQuote) -> Option<crate::pricing::CostBreakdown> {
     crate::pricing::request_for_tier(&quote.model, input, cached, written, output, &quote.tier)
 }
 
+/// Fill previously unknown estimates using the saved usage and request tier.
+pub(crate) fn restore_missing_prices(s: &mut Session, models: &[&str]) -> bool {
+    let mut changed = false;
+    for quote in &mut s.billing_quotes {
+        if !quote.financial || quote.price.is_some() || !models.contains(&quote.model.as_str()) {
+            continue;
+        }
+        if let Some(price) = quote_price(quote) {
+            adjust_quote_total(&mut s.cost, None, Some(price));
+            quote.price = Some(price);
+            changed = true;
+        }
+    }
+    for request in s.requests.iter_mut().chain(
+        s.timeline_history
+            .iter_mut()
+            .flat_map(|turn| &mut turn.requests),
+    ) {
+        if request.cost_usd.is_none() && models.contains(&request.model.as_str()) {
+            fill_request_cost(request, &Value::Null);
+            changed |= request.cost_usd.is_some();
+        }
+    }
+    changed
+}
+
 /// Correct an earlier assumption once the same response acquires an observed request start.
 fn reconcile_request_bill(s: &mut Session, index: usize) {
     let request = &s.requests[index];
