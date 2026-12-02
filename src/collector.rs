@@ -1,10 +1,10 @@
 use crate::billing::{Decision, ReceiptKey};
 use crate::model::{self, CostMember, CostSummary, Session, Snapshot, SourceNotice};
 use crate::source_state::{IssueKind, SourceIssue};
-use crate::{billing, coverage_migration, effort_backfill, source_state};
+use crate::{billing, coverage_migration, effort_backfill, pricing, source_state};
 use eframe::egui;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 const MAX_SESSIONS: usize = 96;
 const CACHE_VERSION: i64 = 8;
+const GPT_6_2_PRICE_BACKFILL: &str = "gpt-6.2-prices-v1";
 const DETAILS_CHARS: usize = 32 * 1024;
 const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -522,6 +523,46 @@ fn catalog_entry(path: &Path) -> Result<Option<CatalogEntry>> {
     }))
 }
 
+/// Save newly available estimates before loading the detail and summary views from SQLite.
+fn restore_cached_prices(db: &mut Connection) -> Result<()> {
+    let applied: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM profiler_meta WHERE key=?1)",
+        [GPT_6_2_PRICE_BACKFILL],
+        |row| row.get(0),
+    )?;
+    if applied {
+        return Ok(());
+    }
+    let models = [pricing::GPT_6_2_SOL, pricing::GPT_6_2_ASTRA];
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut updates = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT id,state FROM sessions WHERE instr(state, ?1) > 0 OR instr(state, ?2) > 0",
+        )?;
+        let mut rows = statement.query(models)?;
+        while let Some(row) = rows.next()? {
+            let state: String = row.get(1)?;
+            let mut session: Session = serde_json::from_str(&state)?;
+            if model::restore_missing_prices(&mut session, &models) {
+                updates.push((row.get::<_, String>(0)?, serde_json::to_string(&session)?));
+            }
+        }
+    }
+    for (id, state) in updates {
+        tx.execute(
+            "UPDATE sessions SET state=?2 WHERE id=?1",
+            params![id, state],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO profiler_meta(key,value) VALUES(?1,'done')",
+        [GPT_6_2_PRICE_BACKFILL],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn load_cost_index(db: &Connection) -> Result<HashMap<String, CostMember>> {
     let mut statement = db.prepare("SELECT id,state FROM sessions")?;
     let rows = statement.query_map([], |row| {
@@ -610,6 +651,7 @@ impl Store {
             };
             source_state::save_issue(&db, &problem.path, Some(&issue))?;
         }
+        restore_cached_prices(&mut db)?;
         let sessions = {
             let mut statement =
                 db.prepare("SELECT id,state FROM sessions ORDER BY last_ms DESC LIMIT 96")?;
@@ -2878,6 +2920,63 @@ mod tests {
         assert!(store.sessions.contains_key("chat"));
         assert!(file.exists());
         drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Opening an older cache prices the archived Fast request and summary once, without replay.
+    #[test]
+    fn cached_fast_request_gets_its_estimate_after_upgrade() {
+        use serde_json::json;
+
+        let dir = fixture("price-backfill");
+        let db = dir.join("state.sqlite");
+        let file = dir.join("rollout-test.jsonl");
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"chat"}}),
+            json!({"type":"event_msg","timestamp_ms":50,
+                "payload":{"type":"task_started","turn_id":"turn"}}),
+            json!({"type":"token_usage_record","timestamp_ms":100,
+                "payload":{"thread_id":"chat","turn_id":"turn","response_id":"fast",
+                    "model":"previously-unpriced","service_tier":"priority","usage":{
+                        "input_tokens":92785,"cached_input_tokens":91392,"cache_write_input_tokens":0,
+                        "output_tokens":6090}}}),
+            json!({"type":"event_msg","timestamp_ms":150,
+                "payload":{"type":"task_started","turn_id":"next"}}),
+        ];
+        let lines: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&file, lines).unwrap();
+        let mut store = Store::open(&db).unwrap();
+        store.ingest(&file).unwrap();
+        let offset = store.source_offsets[&file].0;
+        let session = &store.sessions["chat"];
+        assert_eq!(session.cost.unpriced_requests, 1);
+        assert_eq!(session.timeline_history[0].requests[0].cost_usd, None);
+        store
+            .db
+            .execute(
+                "UPDATE sessions SET state=replace(state,'previously-unpriced',?1) WHERE id='chat'",
+                [pricing::GPT_6_2_SOL],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "DELETE FROM profiler_meta WHERE key=?1",
+                [GPT_6_2_PRICE_BACKFILL],
+            )
+            .unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let store = Store::open(&db).unwrap();
+            let request = &store.sessions["chat"].timeline_history[0].requests[0];
+            let summary = store.costs["chat"].cost.as_ref().unwrap();
+            assert!((request.cost_usd.unwrap() - 0.1456504).abs() < 1e-12);
+            assert!((summary.total() - 0.1456504).abs() < 1e-12);
+            assert_eq!((summary.priced_requests, summary.unpriced_requests), (1, 0));
+            assert_eq!(summary.output_tokens, 6090);
+            assert_eq!(store.source_offsets[&file].0, offset);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

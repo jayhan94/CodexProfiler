@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-pub const AS_OF: &str = "2026-11-14";
+pub const AS_OF: &str = "2026-12-02";
 pub const SOURCE: &str = "https://developers.openai.com/api/docs/pricing";
+pub(crate) const GPT_6_2_SOL: &str = "gpt-6.2-sol";
+pub(crate) const GPT_6_2_ASTRA: &str = "gpt-6.2-astra";
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct CostBreakdown {
@@ -27,11 +29,12 @@ pub fn request(
     output: u64,
 ) -> Option<CostBreakdown> {
     let (fresh_rate, cached_rate, write_rate, output_rate) = match model {
-        "gpt-6.1-sol" => (2.0, 0.10, 2.50, 10.0),
+        "gpt-6.1-sol" | GPT_6_2_SOL => (2.0, 0.10, 2.50, 10.0),
         "gpt-6-sol" => (2.0, 0.20, 2.50, 10.0),
         "gpt-6.1-terra" => (1.0, 0.05, 1.25, 5.0),
         "gpt-6-luna" => (0.10, 0.01, 0.125, 0.50),
         "gpt-6-astra" => (10.0, 1.0, 12.50, 50.0),
+        GPT_6_2_ASTRA => (8.0, 0.40, 10.0, 40.0),
         _ => return None,
     };
     let fresh = input.checked_sub(cached.checked_add(written)?)?;
@@ -60,7 +63,8 @@ pub fn request_for_tier(
     let multiplier = match tier {
         "default" | "standard" | "auto" => 1.0,
         "fast" | "priority" => 2.0,
-        "batch" | "flex" => 0.5,
+        "batch" => 0.5,
+        "flex" if !matches!(model, GPT_6_2_SOL | GPT_6_2_ASTRA) => 0.5,
         "ultrafast" if matches!(model, "gpt-6.1-sol" | "gpt-6-astra") => 6.0,
         _ => return None,
     };
@@ -103,6 +107,16 @@ mod tests {
         let fast = request_for_tier("gpt-6.1-sol", 1000, 800, 0, 100, "priority").unwrap();
         assert!((fast.total() - normal.total() * 2.0).abs() < 1e-12);
         assert!(request_for_tier("gpt-6-luna", 1000, 0, 0, 100, "ultrafast").is_none());
+    }
+
+    // Astra 6.2 uses its own published rates for Fast, including cache writes.
+    #[test]
+    fn astra_6_2_fast_prices_each_token_type() {
+        let fast = request_for_tier(GPT_6_2_ASTRA, 1000, 700, 100, 100, "fast").unwrap();
+        assert!((fast.uncached_usd - 0.0032).abs() < 1e-12);
+        assert!((fast.cached_usd - 0.00056).abs() < 1e-12);
+        assert!((fast.write_usd - 0.002).abs() < 1e-12);
+        assert!((fast.output_usd - 0.008).abs() < 1e-12);
     }
 
     // Unsupported prices and inconsistent telemetry remain unknown rather than zero.
